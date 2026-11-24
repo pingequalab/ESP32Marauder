@@ -3,10 +3,12 @@
 #include <Arduino.h>
 #include <LinkedList.h>
 
-#ifdef MARAUDER_C5
-#define SIGROAM_HARDWARE_DISPLAY "PINGEQUA Scout Lite (Dual-band Wardriver)"
-#else
-#define SIGROAM_HARDWARE_DISPLAY HARDWARE_NAME
+#ifndef SIGROAM_HARDWARE_DISPLAY
+  #ifdef MARAUDER_C5
+    #define SIGROAM_HARDWARE_DISPLAY "PINGEQUA Scout Lite (Dual-band Wardriver)"
+  #else
+    #define SIGROAM_HARDWARE_DISPLAY HARDWARE_NAME
+  #endif
 #endif
 
 extern const char SIGROAM_CMD[];

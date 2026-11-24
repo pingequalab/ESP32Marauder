@@ -1,5 +1,7 @@
 #include "CommandLine.h"
-#include "SigRoam.h"
+#include "SigRoam.h" // SCOUT-LITE
+#include "SdStreamProtocol.h"
+#include "mbedtls/base64.h"
 
 // GCOVR_EXCL_START -- serial protocol output depends on Arduino Serial.
 namespace {
@@ -284,6 +286,9 @@ void CommandLine::runCommand(String input) {
     Serial.println(HELP_REBOOT_CMD);
     Serial.println(HELP_UPDATE_CMD_A);
     Serial.println(HELP_LS_CMD);
+    #ifdef HAS_SD
+      Serial.println(HELP_SD_STREAM_CMD);
+    #endif
     // GCOVR_EXCL_START -- hardware-only command help entry.
     Serial.println(HELP_PROTOCOL_INFO_CMD);
     #ifdef HAS_SD
@@ -320,6 +325,9 @@ void CommandLine::runCommand(String input) {
     Serial.println(HELP_SNIFF_PMKID_CMD);
     Serial.println(HELP_SNIFF_SAE_CMD);
     Serial.println(HELP_REMOTE_ID_CMD);
+    #if defined(HAS_CSI_MOTION)
+      Serial.println(HELP_CSI_MOTION_CMD);
+    #endif
     Serial.println(HELP_STOPSCAN_CMD);
     #ifdef HAS_GPS
       Serial.println(HELP_WARDRIVE_CMD);
@@ -556,6 +564,85 @@ void CommandLine::runCommand(String input) {
         sd_obj.listDir(cmd_args.get(1));
     #endif
   }
+  // Stream an SD file through a machine-readable, base64-framed serial protocol.
+  else if (cmd_args.get(0) == SD_STREAM_CMD) {
+    #ifdef HAS_SD
+      if (wifi_scan_obj.scanning()) {
+        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"error\",\"code\":\"BUSY\"}"));
+        return;
+      }
+      if (!sd_obj.supported) {
+        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"error\",\"code\":\"SD_NOT_READY\"}"));
+        return;
+      }
+      if (cmd_args.size() < 2 || cmd_args.get(1).length() == 0) {
+        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"error\",\"code\":\"PATH_REQUIRED\"}"));
+        return;
+      }
+
+      String path = cmd_args.get(1);
+      if (!path.startsWith("/")) path = "/" + path;
+      File input = sd_obj.getFile(path);
+      if (!input || input.isDirectory()) {
+        if (input) input.close();
+        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"error\",\"code\":\"FILE_NOT_FOUND\"}"));
+        return;
+      }
+
+      const size_t expected_size = input.size();
+      size_t total = 0;
+      uint32_t crc = marauder::kSdStreamCrc32Initial;
+      uint8_t raw[marauder::kSdStreamChunkSize];
+      unsigned char encoded[marauder::kSdStreamEncodedBufferSize];
+      bool success = true;
+
+      Serial.printf(
+        "@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"begin\","
+        "\"encoding\":\"base64\",\"bytes\":%u}\n",
+        static_cast<unsigned int>(expected_size)
+      );
+
+      while (input.available()) {
+        const int bytes_read = input.read(raw, sizeof(raw));
+        if (bytes_read <= 0) {
+          success = false;
+          break;
+        }
+        size_t encoded_size = 0;
+        const int result = mbedtls_base64_encode(
+          encoded, sizeof(encoded), &encoded_size, raw, bytes_read);
+        if (result != 0) {
+          success = false;
+          break;
+        }
+        crc = marauder::sdStreamCrc32Update(crc, raw, bytes_read);
+        total += static_cast<size_t>(bytes_read);
+        Serial.print(F("@MARAUDER:DATA:"));
+        Serial.write(encoded, encoded_size);
+        Serial.println();
+        delay(0);
+      }
+      input.close();
+
+      if (!success || total != expected_size) {
+        Serial.printf(
+          "@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"error\","
+          "\"code\":\"READ_FAILED\",\"bytes\":%u}\n",
+          static_cast<unsigned int>(total)
+        );
+        return;
+      }
+
+      crc = marauder::sdStreamCrc32Finish(crc);
+      Serial.printf(
+        "@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"success\","
+        "\"bytes\":%u,\"crc32\":\"%08x\"}\n",
+        static_cast<unsigned int>(total), static_cast<unsigned int>(crc)
+      );
+    #else
+      Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"error\",\"code\":\"SD_NOT_SUPPORTED\"}"));
+    #endif
+  }
   // GCOVR_EXCL_START -- requires mounted SPIFFS and SD filesystems.
   else if (cmd_args.get(0) == PROTOCOL_INFO_CMD) {
     int machine_arg = this->argSearch(&cmd_args, "--machine");
@@ -569,7 +656,7 @@ void CommandLine::runCommand(String input) {
           "@MARAUDER:{\"protocol\":1,\"tx\":\"%s\",\"command\":\"protocolinfo\","
           "\"status\":\"success\",\"code\":\"OK\",\"firmware\":\"%s\","
           "\"capabilities\":[\"spiffs-backup\",\"spiffs-backup-status\","
-          "\"spiffs-restore\"],\"backupPath\":\"/spiffs\"}\n",
+          "\"spiffs-restore\",\"sd-stream\"],\"backupPath\":\"/spiffs\"}\n",
           transaction_id.c_str(), version_number.c_str()
         );
       #else
@@ -986,6 +1073,31 @@ void CommandLine::runCommand(String input) {
       Serial.println(STOPSCAN_CMD);
       wifi_scan_obj.StartScan(WIFI_SCAN_AP_STA, TFT_MAGENTA);
     }
+    #if defined(HAS_CSI_MOTION)
+    else if (cmd_args.get(0) == CSI_MOTION_CMD) {
+      if (cmd_args.size() == 3 && cmd_args.get(1) == "start") {
+        const int ap_index = cmd_args.get(2).toInt();
+        if (ap_index < 0 || ap_index >= access_points->size()) {
+          Serial.println(F("Invalid AP index. Run sniffbeacon, stopscan, then list -a."));
+        } else {
+          const AccessPoint& ap = access_points->get(ap_index);
+          if (!csi_motion_obj.start(ap.bssid, ap.essid, ap.channel))
+            Serial.println(F("CSI motion start failed"));
+        }
+      } else if (cmd_args.size() == 2 && cmd_args.get(1) == "recalibrate") {
+        if (!csi_motion_obj.active()) Serial.println(F("CSI motion is not running"));
+        else {
+          csi_motion_obj.recalibrate();
+          Serial.println(F("CSI motion recalibration started; keep still for 30 seconds"));
+        }
+      } else if (cmd_args.size() == 2 && cmd_args.get(1) == "status") {
+        if (!csi_motion_obj.active()) Serial.println(F("CSI motion is not running"));
+        else csi_motion_obj.printStatus();
+      } else {
+        Serial.println(HELP_CSI_MOTION_CMD);
+      }
+    }
+    #endif
     // Raw sniff
     else if (cmd_args.get(0) == SNIFF_RAW_CMD)
       this->startScanFromCLI(WIFI_SCAN_RAW_CAPTURE, TFT_WHITE, "Raw sniff");
@@ -1870,17 +1982,11 @@ void CommandLine::runCommand(String input) {
         for (int i = 0; i < stations->size(); i++) {
           Station station = stations->get(i);
           if (station.selected) {
-            // Unselect "selected" ap
-            Station new_sta = station;
-            new_sta.selected = false;
-            stations->set(i, new_sta);
+            wifi_scan_obj.setStationSelected(i, false);
             count_unselected += 1;
           }
           else {
-            // Select "unselected" ap
-            Station new_sta = station;
-            new_sta.selected = true;
-            stations->set(i, new_sta);
+            wifi_scan_obj.setStationSelected(i, true);
             count_selected += 1;
           }
         }
@@ -1891,24 +1997,18 @@ void CommandLine::runCommand(String input) {
         // Mark Stations as selected
         for (int i = 0; i < sta_index.size(); i++) {
           int index = sta_index.get(i).toInt();
-          Station station = stations->get(index);
           if (!this->inRange(stations->size(), index)) {
             Serial.print(F("Index not in range: "));
             Serial.println(index);
             continue;
           }
+          Station station = stations->get(index);
           if (station.selected) {
-            // Unselect "selected" ap
-            Station new_sta = station;
-            new_sta.selected = false;
-            stations->set(index, new_sta);
+            wifi_scan_obj.setStationSelected(index, false);
             count_unselected += 1;
           }
           else {
-            // Select "unselected" ap
-            Station new_sta = station;
-            new_sta.selected = true;
-            stations->set(index, new_sta);
+            wifi_scan_obj.setStationSelected(index, true);
             count_selected += 1;
           }
         }

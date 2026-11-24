@@ -102,17 +102,25 @@ void Buffer::gpxOpen(const char* file_name, fs::FS* fs, bool serial) {
 }
 
 void Buffer::add(const uint8_t* buf, uint32_t len, bool is_pcap){
+  constexpr uint32_t pcap_record_header_len = 16;
+  const uint32_t record_header_len = is_pcap ? pcap_record_header_len : 0;
+  if (!writing || !buf || len > BUF_SIZE || record_header_len + len > BUF_SIZE) return;
+
+  portENTER_CRITICAL(&bufferMux);
+
   // buffer is full -> drop packet
-  if((useA && bufSizeA + len >= BUF_SIZE && bufSizeB > 0) || (!useA && bufSizeB + len >= BUF_SIZE && bufSizeA > 0)){
+  if((useA && bufSizeA + record_header_len + len > BUF_SIZE && bufSizeB > 0) ||
+     (!useA && bufSizeB + record_header_len + len > BUF_SIZE && bufSizeA > 0)){
     //Serial.print(";"); 
+    portEXIT_CRITICAL(&bufferMux);
     return;
   }
   
-  if(useA && bufSizeA + len + 16 >= BUF_SIZE && bufSizeB == 0){
+  if(useA && bufSizeA + record_header_len + len > BUF_SIZE && bufSizeB == 0){
     useA = false;
     //Serial.println("\nswitched to buffer B");
   }
-  else if(!useA && bufSizeB + len + 16 >= BUF_SIZE && bufSizeA == 0){
+  else if(!useA && bufSizeB + record_header_len + len > BUF_SIZE && bufSizeA == 0){
     useA = true;
     //Serial.println("\nswitched to buffer A");
   }
@@ -123,13 +131,19 @@ void Buffer::add(const uint8_t* buf, uint32_t len, bool is_pcap){
   microSeconds -= seconds*1000*1000; // e.g. 45200400 - 45*1000*1000 = 45200400 - 45000000 = 400us (because we only need the offset)
   
   if (is_pcap) {
-    write(seconds); // ts_sec
-    write(microSeconds); // ts_usec
-    write(len); // incl_len
-    write(len); // orig_len
+    uint8_t header[pcap_record_header_len];
+    const uint32_t values[] = {seconds, microSeconds, len, len};
+    for (size_t i = 0; i < 4; i++) {
+      header[i * 4] = values[i];
+      header[i * 4 + 1] = values[i] >> 8;
+      header[i * 4 + 2] = values[i] >> 16;
+      header[i * 4 + 3] = values[i] >> 24;
+    }
+    writeUnlocked(header, sizeof(header));
   }
   
-  write(buf, len); // packet payload
+  writeUnlocked(buf, len); // packet payload
+  portEXIT_CRITICAL(&bufferMux);
 }
 
 void Buffer::append(wifi_promiscuous_pkt_t *packet, int len) {
@@ -172,74 +186,26 @@ void Buffer::write(uint16_t n){
 }
 
 void Buffer::write(const uint8_t* buf, uint32_t len){
-  if(!writing) return;
-  while(saving) delay(10);
-  
+  if(!writing || !buf || len > BUF_SIZE) return;
+  portENTER_CRITICAL(&bufferMux);
+  if (!saving) writeUnlocked(buf, len);
+  portEXIT_CRITICAL(&bufferMux);
+}
+
+bool Buffer::writeUnlocked(const uint8_t* buf, uint32_t len){
   if(useA){
+    if (len > BUF_SIZE - bufSizeA) return false;
     memcpy(&bufA[bufSizeA], buf, len);
     bufSizeA += len;
   }else{
+    if (len > BUF_SIZE - bufSizeB) return false;
     memcpy(&bufB[bufSizeB], buf, len);
     bufSizeB += len;
   }
+  return true;
 }
 
-void Buffer::saveFs(){
-  const bool wardrive = fileName.indexOf("wardrive_") >= 0;
-  file = fs->open(fileName, FILE_APPEND);
-  if (!file) {
-    Serial.println(text02+fileName+"'");
-    if (wardrive)
-      sigroamNoteSdDrop();
-    return;
-  }
-
-  size_t expect = 0;
-  size_t wrote = 0;
-  if(useA){
-    if(bufSizeB > 0){
-      expect += bufSizeB;
-      wrote += file.write(bufB, bufSizeB);
-    }
-    if(bufSizeA > 0){
-      expect += bufSizeA;
-      wrote += file.write(bufA, bufSizeA);
-    }
-  } else {
-    if(bufSizeA > 0){
-      expect += bufSizeA;
-      wrote += file.write(bufA, bufSizeA);
-    }
-    if(bufSizeB > 0){
-      expect += bufSizeB;
-      wrote += file.write(bufB, bufSizeB);
-    }
-  }
-
-  if (wardrive && wrote != expect)
-    sigroamNoteSdDrop();
-
-  // SCOUT-LITE
-  size_t written = file.size();
-  file.close();
-
-  if (rotate_bytes > 0 && rotate_name && written >= rotate_bytes) {
-    createFile(rotate_name, false);
-    File next = fs->open(fileName, FILE_APPEND);
-    if (next) {
-      const size_t header_len = rotate_header.length();
-      const size_t header_wrote = next.print(rotate_header);
-      next.close();
-      if (wardrive && header_wrote != header_len)
-        sigroamNoteSdDrop();
-    }
-    else if (rotate_name && strcmp(rotate_name, "wardrive") == 0) {
-      sigroamNoteSdDrop();
-    }
-  }
-}
-
-void Buffer::saveSerial() {
+bool Buffer::saveSerial(const uint8_t* data, uint32_t len) {
   // Saves to main console UART, user-facing app will ignore these markers
   // Uses / and ] in markers as they are illegal characters for SSIDs
   const char* mark_begin = "[BUF/BEGIN]";
@@ -249,50 +215,108 @@ void Buffer::saveSerial() {
 
   // Additional buffer and memcpy's so that a single Serial.write() is called
   // This is necessary so that other console output isn't mixed into buffer stream
-  uint8_t* buf = (uint8_t*)malloc(mark_begin_len + bufSizeA + bufSizeB + mark_close_len);
+  uint8_t* buf = (uint8_t*)malloc(mark_begin_len + len + mark_close_len);
+  if (!buf) return false;
   uint8_t* it = buf;
   memcpy(it, mark_begin, mark_begin_len);
   it += mark_begin_len;
 
-  if(useA){
-    if(bufSizeB > 0){
-      memcpy(it, bufB, bufSizeB);
-      it += bufSizeB;
-    }
-    if(bufSizeA > 0){
-      memcpy(it, bufA, bufSizeA);
-      it += bufSizeA;
-    }
-  } else {
-    if(bufSizeA > 0){
-      memcpy(it, bufA, bufSizeA);
-      it += bufSizeA;
-    }
-    if(bufSizeB > 0){
-      memcpy(it, bufB, bufSizeB);
-      it += bufSizeB;
-    }
-  }
+  memcpy(it, data, len);
+  it += len;
 
   memcpy(it, mark_close, mark_close_len);
   it += mark_close_len;
   Serial.write(buf, it - buf);
   free(buf);
+  return true;
 }
 
 void Buffer::save() {
-  saving = true;
+  File output;
+  bool fileOpenAttempted = false;
+  #ifdef ARDUINO
+  // SCOUT-LITE
+  const bool wardrive = fileName.indexOf("wardrive_") >= 0;
+  #endif
+  // Reception can continue into the active buffer while the inactive buffer is written.
+  for (int pass = 0; pass < 2; ++pass) {
+    portENTER_CRITICAL(&bufferMux);
+    if (saving || (bufSizeA + bufSizeB) == 0) {
+      portEXIT_CRITICAL(&bufferMux);
+      break;
+    }
 
-  if((bufSizeA + bufSizeB) == 0){
+    // The inactive buffer is older. If empty, hand the active buffer to the writer.
+    bool saveA = !useA;
+    if ((saveA ? bufSizeA : bufSizeB) == 0) {
+      saveA = useA;
+      useA = !useA;
+    }
+    const uint8_t* data = saveA ? bufA : bufB;
+    const uint32_t len = saveA ? bufSizeA : bufSizeB;
+    saving = true;
+    portEXIT_CRITICAL(&bufferMux);
+
+    // Retry failed serial allocations before writing to disk to avoid duplicate SD records.
+    if (this->serial && !saveSerial(data, len)) {
+      portENTER_CRITICAL(&bufferMux);
+      saving = false;
+      portEXIT_CRITICAL(&bufferMux);
+      break;
+    }
+    if (this->fs) {
+      if (!fileOpenAttempted) {
+        output = fs->open(fileName, FILE_APPEND);
+        fileOpenAttempted = true;
+        if (!output) {
+          Serial.println(text02+fileName+"'");
+          #ifdef ARDUINO
+          // SCOUT-LITE
+          if (wardrive)
+            sigroamNoteSdDrop();
+          #endif
+        }
+      }
+      if (output) {
+        #ifdef ARDUINO
+        const size_t wrote = output.write(data, len);
+        // SCOUT-LITE
+        if (wardrive && wrote != len)
+          sigroamNoteSdDrop();
+        #else
+        output.write(data, len);
+        #endif
+      }
+    }
+
+    portENTER_CRITICAL(&bufferMux);
+    if (saveA) bufSizeA = 0;
+    else bufSizeB = 0;
     saving = false;
-    return;
+    portEXIT_CRITICAL(&bufferMux);
   }
+  if (output) {
+    #ifdef ARDUINO
+    // SCOUT-LITE
+    const size_t written = output.size();
+    #endif
+    output.close();
 
-  if(this->fs) saveFs();
-  if(this->serial) saveSerial();
-
-  bufSizeA = 0;
-  bufSizeB = 0;
-
-  saving = false;
+    #ifdef ARDUINO
+    if (rotate_bytes > 0 && rotate_name && written >= rotate_bytes) {
+      createFile(rotate_name, false);
+      File next = fs->open(fileName, FILE_APPEND);
+      if (next) {
+        const size_t header_len = rotate_header.length();
+        const size_t header_wrote = next.print(rotate_header);
+        next.close();
+        if (wardrive && header_wrote != header_len)
+          sigroamNoteSdDrop();
+      }
+      else if (strcmp(rotate_name, "wardrive") == 0) {
+        sigroamNoteSdDrop();
+      }
+    }
+    #endif
+  }
 }

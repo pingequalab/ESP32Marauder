@@ -8,6 +8,8 @@
 #include "GpsTrackerStats.h"
 #include "IBeacon.h"
 #include "RemoteIdDecoder.h"
+#include "WigleFormat.h"
+#include "BeaconFrame.h"
 
 #include <ArduinoJson.h>
 #include <algorithm>
@@ -83,8 +85,6 @@
 
 #ifdef HAS_DIRECT_UPLOAD
   #include <WiFiClientSecure.h>
-  #include <HTTPClient.h>
-  #include "mbedtls/sha256.h"
 #endif
 
 #define bad_list_length 3
@@ -182,8 +182,14 @@
 #define BT_ATTACK_FINDMY_LIVE 86
 #define REMOTE_ID_SCAN_ALL 87
 #define REMOTE_ID_SCAN_TARGET 88
+#define WIFI_SCAN_CSI_MOTION 89
 
 #define WIFI_ATTACK_FUNNY_BEACON 99 
+
+#define ATTACK_AP_SCOPE_NONE 0
+#define ATTACK_AP_SCOPE_BROADCAST 1
+#define ATTACK_AP_SCOPE_ALL_STATIONS 2
+#define ATTACK_AP_SCOPE_PICK_STATIONS 3
 
 #define BASE_MULTIPLIER 4
 
@@ -518,6 +524,15 @@ class WiFiScan
     void initWiFi(uint8_t scan_mode);
     uint8_t bluetoothScanTime = 5;
     int packets_sent = 0;
+    marauder::BeaconIdentity random_beacon_identities[marauder::kRandomBeaconIdentityCount] = {};
+    marauder::BeaconIdentity rick_roll_identities[8] = {};
+    marauder::BeaconIdentity funny_beacon_identities[12] = {};
+    uint32_t random_beacon_cycle_started = 0;
+    uint16_t compatibility_beacon_sequence = 0;
+    uint8_t beacon_transmit_channel = 0;
+    bool random_beacon_cycle_ready = false;
+    bool rick_roll_identities_ready = false;
+    bool funny_beacon_identities_ready = false;
     const wifi_promiscuous_filter_t filt = {.filter_mask=WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA};
     #ifdef HAS_BT
       NimBLEScan* pBLEScan;
@@ -763,14 +778,6 @@ class WiFiScan
         NimBLEAdvertisementData ScanData;
       };
 
-      struct WatchModel
-      {
-          uint8_t value;
-          const char *name;
-      };
-
-      WatchModel* watch_models = nullptr;
-
       static void scanCompleteCB(BLEScanResults scanResults);
       NimBLEAdvertisementData GetUniversalAdvertisementData(EBLEPayloadType type);
     #endif
@@ -818,7 +825,7 @@ class WiFiScan
     IPAddress advanceScanIP();
     bool isHostAlive(IPAddress ip);
     bool checkHostPort(IPAddress ip, uint16_t port, uint16_t timeout = 100);
-    String extractManufacturer(const uint8_t* payload);
+    String extractManufacturer(const uint8_t* payload, size_t payload_len);
     int checkMatchAP(char addr[], bool update_ap = true);
     uint8_t getSecurityType(const uint8_t* beacon, uint16_t len);
     void addAnalyzerValue(int16_t value, int rssi_avg, int16_t target_array[], int array_size);
@@ -853,6 +860,35 @@ class WiFiScan
     void sendEapolBagMsg1(uint8_t bssid[6], int channel, uint8_t mac[6], uint8_t sec = WIFI_SECURITY_WPA2);
     void sendAssociationSleep(const char* ESSID, uint8_t bssid[6], int channel, uint8_t mac[6]);
     void broadcastRandomSSID(uint32_t currentTime);
+    uint8_t randomVisibleBeaconChannel();
+    void generateBeaconBssid(
+      uint8_t bssid[6],
+      const marauder::BeaconIdentity* existing,
+      size_t existing_count
+    );
+    void populateBeaconIdentity(
+      marauder::BeaconIdentity& identity,
+      const char* essid,
+      uint8_t channel,
+      const uint8_t* bssid = nullptr
+    );
+    void generateRandomBeaconCycle(uint32_t current_time);
+    void generateNamedBeaconSet(
+      marauder::BeaconIdentity* identities,
+      size_t identity_count,
+      const char* const* names
+    );
+    void transmitBeaconIdentity(
+      marauder::BeaconIdentity& identity,
+      uint32_t current_time,
+      uint8_t copies = 2
+    );
+    bool setBeaconTransmitChannel(uint8_t channel);
+    void transmitBeaconSet(
+      marauder::BeaconIdentity* identities,
+      size_t identity_count,
+      uint32_t current_time
+    );
     void broadcastCustomBeacon(uint32_t current_time, ssid custom_ssid, bool for_camera = false);
     void broadcastCustomBeacon(uint32_t current_time, AccessPoint custom_ssid, int scan_mode);
     void broadcastSetSSID(uint32_t current_time, const char* ESSID, uint8_t chan = 0, bool legit = false);
@@ -925,7 +961,7 @@ class WiFiScan
     static MacEntry mac_entries[mac_history_len_half];
     static uint8_t mac_entry_state[mac_history_len_half];
 
-    String header_line = "WigleWifi-1.4,appRelease=" + (String)MARAUDER_VERSION + ",model=ESP32 Marauder,release=" + (String)MARAUDER_VERSION + ",device=ESP32 Marauder,display=SPI TFT,board=ESP32 Marauder,brand=JustCallMeKoko\nMAC,SSID,AuthMode,FirstSeen,Channel,RSSI,CurrentLatitude,CurrentLongitude,AltitudeMeters,AccuracyMeters,Type\n";
+    String header_line = "WigleWifi-1.6,appRelease=" + (String)MARAUDER_VERSION + ",model=ESP32 Marauder,release=" + (String)MARAUDER_VERSION + ",device=ESP32 Marauder,display=SPI TFT,board=ESP32 Marauder,brand=JustCallMeKoko\n" + WIGLE_CSV_COLUMNS + "\n";
 
     uint8_t dual_band_channels[DUAL_BAND_CHANNELS] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165, 169, 173, 177};
 
@@ -1152,7 +1188,7 @@ class WiFiScan
     bool seen_mac(unsigned char* mac, bool simple = true);
     int update_mac_entry(const uint8_t mac[6], int8_t rssi = 0, bool bt = false);
     inline void insert_mac_entry(uint32_t idx, const uint8_t mac[6], uint32_t now_ms, int8_t rssi = 0, bool bt = false);
-    void evict_and_insert(const uint8_t mac[6], uint32_t now_ms);
+    void evict_and_insert(const uint8_t mac[6], uint32_t now_ms, int8_t rssi, bool bt);
     uint8_t build_top10_for_ui(MacEntry* out_top10, MacSortMode mode);
     void save_mac(unsigned char* mac);
     #ifdef HAS_BT
@@ -1187,6 +1223,7 @@ class WiFiScan
     void changeChannel(int chan = -1);
     void RunAPInfo(uint16_t index, bool do_display = true);
     void RunInfo();
+    bool setStationSelected(uint16_t index, bool selected);
     void RunSetMac(uint8_t * mac, bool ap = true);
     void RunGenerateRandomMac(bool ap = true);
     void RunGenerateSSIDs(int count = 20);
@@ -1202,6 +1239,7 @@ class WiFiScan
     void RunSetupGPSTracker(uint8_t scan_mode);
     void channelHop(bool filtered = false, bool ranged = false);
     uint8_t currentScanMode = 0;
+    bool guided_attack_profile = false;
     void main(uint32_t currentTime);
     void StartScan(uint8_t scan_mode, uint16_t color = 0);
     void StopScan(uint8_t scan_mode);

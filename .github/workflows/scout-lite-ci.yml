@@ -13,6 +13,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  scout-lite-guard:
+    name: Scout Lite hooks & invariants
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Verify Scout Lite hooks and invariants
+        run: python3 tools/verify_scout_lite_hooks.py
+
   native-unit-tests:
     name: Native Unity tests
     runs-on: ubuntu-latest

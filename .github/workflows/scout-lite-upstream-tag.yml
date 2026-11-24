@@ -1,37 +1,48 @@
-# Channel A. This is the only upstream-tag schedule.
-# GitHub runs schedule from the default branch, so this starts after the file is on master.
-# Latest stable tag: the newest GitHub Release that is not a draft and not a prerelease.
-# Unchanged: exit 0. No issue and no AI.
-# Changed: open one issue, then stop. No firmware build, firmware PR, merge, release, or flash.
+# Automated upstream release tracker & dry-run merge preflight for PINGEQUA Scout Lite.
+# Runs daily (and on manual dispatch) against justcallmekoko/ESP32Marauder stable releases.
+# - Unchanged tag: exits 0 cleanly.
+# - New stable tag, zero merge conflicts: creates/updates draft sync branch & Draft PR (triggers Scout Lite CI).
+# - New stable tag, merge conflicts detected: opens one idempotent Issue with exact conflict list & diff summary.
+# Never auto-merges, never tags a release, and never flashes hardware.
 
 name: Scout Lite upstream tag
 
 on:
   schedule:
     - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: "Optional upstream stable tag override (e.g. v1.22.0); blank uses latest stable release"
+        required: false
+        default: ""
 
 permissions:
-  contents: read
+  contents: write
   issues: write
+  pull-requests: write
 
 concurrency:
   group: scout-lite-upstream-tag
   cancel-in-progress: false
 
 jobs:
-  check-stable-tag:
-    name: Compare upstream stable tag
+  check-and-preflight-upstream:
+    name: Track upstream tag & dry-run merge
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
 
-      - name: Compare recorded tag
+      - name: Compare tag and run merge preflight
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          TARGET_TAG_INPUT: ${{ github.event.inputs.target_tag }}
         run: |
           set -euo pipefail
 
@@ -43,53 +54,90 @@ jobs:
             exit 1
           fi
           recorded="${recorded_lines[0]##* }"
-          if ! [[ "$recorded" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
-            echo "recorded tag is not a stable tag: ${recorded}" >&2
+
+          if [ -n "$TARGET_TAG_INPUT" ]; then
+            latest="$TARGET_TAG_INPUT"
+          else
+            latest=$(curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "User-Agent: pingequa-scout-lite-tag-check" \
+              https://api.github.com/repos/justcallmekoko/ESP32Marauder/releases/latest \
+              | jq -er '.tag_name | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))')
+          fi
+
+          if ! [[ "$latest" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+            echo "target tag is not a stable tag: ${latest}" >&2
             exit 1
           fi
 
-          latest=$(curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            -H "User-Agent: pingequa-scout-lite-tag-check" \
-            https://api.github.com/repos/justcallmekoko/ESP32Marauder/releases/latest \
-            | jq -er '.tag_name | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))')
-
           if [ "$latest" = "$recorded" ]; then
+            echo "Already synced to upstream ${recorded}."
             exit 0
           fi
 
-          marker="scout-lite-upstream-tag:${latest}"
-          page=1
-          while true; do
-            batch=$(gh api "repos/${REPO}/issues?state=all&per_page=100&page=${page}")
-            count=$(jq 'length' <<<"$batch")
-            if [ "$count" -eq 0 ]; then
-              break
-            fi
-            hit=$(jq --arg m "$marker" '[.[] | select(.pull_request | not) | select(((.body // "") | gsub("\r"; "")) | split("\n") | index($m))] | length' <<<"$batch")
-            if [ "$hit" -gt 0 ]; then
+          git remote add upstream https://github.com/justcallmekoko/ESP32Marauder.git 2>/dev/null || \
+            git remote set-url upstream https://github.com/justcallmekoko/ESP32Marauder.git
+          git fetch --no-tags upstream "refs/tags/${latest}:refs/tags/${latest}"
+
+          commit_count=$(git rev-list --count "HEAD..${latest}")
+          commit_summary=$(git log --oneline "HEAD..${latest}" | head -n 40)
+
+          sync_branch="scout-lite/sync-${latest}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git checkout -b "$sync_branch" && git merge --no-edit --no-ff "$latest"; then
+            if python3 tools/verify_scout_lite_hooks.py; then
+              sed -i "s/^${key} ${recorded}$/${key} ${latest}/" "$status_file"
+              git add "$status_file"
+              git commit --amend --no-edit
+              git push -u origin "$sync_branch" --force-with-lease
+
+              existing_pr=$(gh pr list --repo "$REPO" --head "$sync_branch" --state open --json number --jq '.[0].number // ""')
+              if [ -z "$existing_pr" ]; then
+                pr_body=$(mktemp)
+                {
+                  printf '自动预演合并上游正式版本 `%s` 成功（零冲突且 Scout Lite 钩子校验通过）。\n\n' "$latest"
+                  printf -- '- 上游 Release: https://github.com/justcallmekoko/ESP32Marauder/releases/tag/%s\n' "$latest"
+                  printf -- '- 基线变更: `%s` → `%s`（共 %s 个上游提交）\n\n' "$recorded" "$latest" "$commit_count"
+                  printf '### 上游提交摘要（前 40 条）\n```\n%s\n```\n\n' "$commit_summary"
+                  printf '请等待 Scout Lite CI（钩子校验 + Native Unity 单测 + MARAUDER_C5 编译）全部通过后，再安排真机回归与人工合并。\n'
+                } > "$pr_body"
+                gh pr create --repo "$REPO" --draft --head "$sync_branch" \
+                  --title "chore(upstream): sync official ESP32Marauder ${latest}" \
+                  --body-file "$pr_body"
+              fi
               exit 0
             fi
-            if [ "$count" -lt 100 ]; then
-              break
-            fi
-            page=$((page + 1))
-            if [ "$page" -gt 20 ]; then
-              echo "stopped paging issues before proving ${marker} is new" >&2
-              exit 1
-            fi
-          done
+          fi
+
+          # Conflict or hook-guard failure: collect exact conflict files and open one idempotent Issue.
+          conflict_files=$(git diff --name-only --diff-filter=U || true)
+          git merge --abort 2>/dev/null || true
+
+          marker="scout-lite-upstream-tag:${latest}"
+          existing_issue=$(gh issue list --repo "$REPO" --state all --search "$marker" --json number --jq '.[0].number // ""')
+          if [ -n "$existing_issue" ]; then
+            echo "Issue #${existing_issue} already exists for ${latest}."
+            exit 0
+          fi
 
           body_file=$(mktemp)
           {
-            printf '%s\n' "$marker"
-            printf '\n'
-            printf '已处理 tag：`%s`\n' "$recorded"
-            printf '上游最新正式 release tag：`%s`\n' "$latest"
-            printf 'https://github.com/justcallmekoko/ESP32Marauder/releases/tag/%s\n' "$latest"
-            printf '\n'
-            printf '%s\n' "同一 tag 只开这一条。不打开固件 PR，不合并，不编译固件，不发布，不刷机。"
-            printf '%s\n' "人处理完后，把 ${key} 那一行改成这个 tag。"
+            printf '%s\n\n' "$marker"
+            printf '上游最新正式 release tag：`%s`（当前已同步：`%s`，新增 %s 个提交）\n' "$latest" "$recorded" "$commit_count"
+            printf 'https://github.com/justcallmekoko/ESP32Marauder/releases/tag/%s\n\n' "$latest"
+            printf '### 自动合并预演结果：需要人工解决冲突\n'
+            if [ -n "$conflict_files" ]; then
+              printf '冲突文件列表：\n'
+              while IFS= read -r f; do
+                [ -n "$f" ] && printf -- '- `%s`\n' "$f"
+              done <<< "$conflict_files"
+            else
+              printf -- '- 合并无文本冲突，但 `tools/verify_scout_lite_hooks.py` 钩子校验未通过。\n'
+            fi
+            printf '\n### 上游提交摘要（前 40 条）\n```\n%s\n```\n\n' "$commit_summary"
+            printf '### 推荐本地同步命令\n```bash\ngit fetch upstream --tags\ngit checkout -b scout-lite/sync-%s\ngit merge --no-ff %s\npython3 tools/verify_scout_lite_hooks.py\n```\n' "$latest" "$latest"
           } > "$body_file"
-          gh issue create --repo "$REPO" --title "上游稳定 tag 变为 ${latest}" --body-file "$body_file"
+          gh issue create --repo "$REPO" --title "上游稳定 tag 变为 ${latest}（需处理合并冲突）" --body-file "$body_file"

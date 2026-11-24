@@ -14,7 +14,7 @@
 
 通道 A 只读下面这一行，当作已经处理过的上游稳定 tag。稳定 tag 指 `justcallmekoko/ESP32Marauder` 最新的非 draft、非 prerelease Release。人把这一行改成新 tag 之后，下一次检查才把它当成已处理。
 
-scout-lite-upstream-stable-tag: v1.18.0
+scout-lite-upstream-stable-tag: v1.21.0
 
 已有文档，只链接，不在这里复述：
 

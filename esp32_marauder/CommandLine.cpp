@@ -378,9 +378,13 @@ void CommandLine::runCommand(String input) {
   }
 
   // SCOUT-LITE
-  // SigRoam status only. The Marauder app menu never sends this word.
+  // SigRoam status and read-only PQID probe. The Marauder app menu never sends these words.
   if (cmd_args.get(0) == SIGROAM_CMD) {
     sigroamRunCommand(cmd_args);
+    return;
+  }
+  if (cmd_args.get(0).equalsIgnoreCase(PQID_CMD)) {
+    sigroamPrintPqid();
     return;
   }
 

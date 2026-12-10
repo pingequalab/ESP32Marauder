@@ -1,6 +1,7 @@
 #include "sigroam_logic.h"
 
 #include <stdio.h>
+#include <string.h>
 
 static int g_fail = 0;
 
@@ -48,6 +49,29 @@ int main() {
   seen = 0xFFFFFFFFu;
   check(sigroam_psram_low(100, 50, &seen) == 50 && seen == 50, "psram idf first");
   check(sigroam_psram_low(0, 0, &seen) == 0 && seen == 0, "psram real zero");
+
+  char pqid_buf[96];
+  check(sigroam_format_pqid(pqid_buf, sizeof(pqid_buf), "pingequa:scout-lite", "v1.21.0") &&
+        strcmp(pqid_buf, "PQID project=pingequa:scout-lite version=v1.21.0") == 0,
+        "pqid standard");
+  check(sigroam_format_pqid(pqid_buf, sizeof(pqid_buf), 0, "") &&
+        strcmp(pqid_buf, "PQID project=unknown version=unknown") == 0,
+        "pqid fallback");
+  char non_term[32];
+  memset(non_term, 'x', sizeof(non_term));
+  check(sigroam_format_pqid(pqid_buf, sizeof(pqid_buf), non_term, non_term) &&
+        strcmp(pqid_buf, "PQID project=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx version=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") == 0,
+        "pqid 31-char cap max 85B");
+  char exact24[24];
+  char exact25[25];
+  check(!sigroam_format_pqid(exact24, sizeof(exact24), "a", "b"), "pqid exact24 trunc");
+  check(sigroam_format_pqid(exact25, sizeof(exact25), "a", "b") &&
+        strcmp(exact25, "PQID project=a version=b") == 0, "pqid exact25 fit");
+  char tiny[8];
+  check(!sigroam_format_pqid(tiny, sizeof(tiny), "pingequa:scout-lite", "v1.21.0"),
+        "pqid small buf");
+  check(!sigroam_format_pqid(0, sizeof(pqid_buf), "a", "b"), "pqid null out");
+  check(!sigroam_format_pqid(pqid_buf, 0, "a", "b"), "pqid zero size");
 
   if (g_fail) {
     fprintf(stderr, "%d failed\n", g_fail);

@@ -10,7 +10,20 @@ REQUIRED_PATTERNS = {
     "esp32_marauder/ScoutLiteConfig.h": [
         "#define HAS_PSRAM",
         'PINGEQUA Scout Lite (Dual-band Wardriver)',
+        '#define PINGEQUA_APP_PROJECT_NAME "pingequa:scout-lite"',
+        "#define PINGEQUA_APP_VERSION MARAUDER_VERSION",
         '#define FCC_ID "See hardware label"',
+    ],
+    "esp32_marauder/ScoutLiteAppDesc.cpp": [
+        'extern "C"',
+        'section(".rodata_desc")',
+        "esp_app_desc_t esp_app_desc",
+        "ESP_APP_DESC_MAGIC_WORD",
+        "PINGEQUA_APP_PROJECT_NAME",
+        "PINGEQUA_APP_VERSION",
+        "CONFIG_ESP_EFUSE_BLOCK_REV_MIN_FULL",
+        "CONFIG_ESP_EFUSE_BLOCK_REV_MAX_FULL",
+        "CONFIG_MMU_PAGE_SIZE",
     ],
     "esp32_marauder/configs.h": [
         '#include "ScoutLiteConfig.h"',
@@ -26,6 +39,8 @@ REQUIRED_PATTERNS = {
         "sigroamPrintBootBanner()",
         "if (cmd_args.get(0) == SIGROAM_CMD)",
         "sigroamRunCommand(cmd_args);",
+        "if (cmd_args.get(0).equalsIgnoreCase(PQID_CMD))",
+        "sigroamPrintPqid();",
         "uploadWardriveLogs(upload_dest)",
         "gps_obj.main(); // SCOUT-LITE",
     ],
@@ -62,6 +77,8 @@ REQUIRED_PATTERNS = {
     ],
     "esp32_marauder/SigRoam.cpp": [
         "void sigroamRunCommand(",
+        "void sigroamPrintPqid(",
+        "esp_app_get_description()",
         "void printSigRoamStatus()",
         "void printSigRoamMem()",
         "bool collectWardriveLogs()",

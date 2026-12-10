@@ -12,6 +12,7 @@
 #endif
 
 extern const char SIGROAM_CMD[];
+extern const char PQID_CMD[];
 
 struct SigRoamState {
   uint32_t wardrive_split_kb = 1024;
@@ -33,3 +34,4 @@ void sigroamNoteSdDrop();
 void sigroamOnStartScan(uint8_t scan_mode);
 void sigroamArmWardriveRotate(const String& header_line);
 void sigroamPrintBootBanner();
+void sigroamPrintPqid();

@@ -71,6 +71,36 @@ void test_sigroam_psram_low_water(void) {
   TEST_ASSERT_EQUAL_UINT32(8100000u, seen_min);
 }
 
+void test_sigroam_format_pqid(void) {
+  char buf[96];
+
+  TEST_ASSERT_TRUE(sigroam_format_pqid(buf, sizeof(buf), "pingequa:scout-lite", "v1.21.0"));
+  TEST_ASSERT_EQUAL_STRING("PQID project=pingequa:scout-lite version=v1.21.0", buf);
+
+  TEST_ASSERT_TRUE(sigroam_format_pqid(buf, sizeof(buf), nullptr, ""));
+  TEST_ASSERT_EQUAL_STRING("PQID project=unknown version=unknown", buf);
+
+  // Bounded at 31 chars even if source lacks NUL terminator within 32 bytes (max 85 bytes incl. NUL)
+  char non_terminated[32];
+  for (int i = 0; i < 32; i++) non_terminated[i] = 'a';
+  TEST_ASSERT_TRUE(sigroam_format_pqid(buf, sizeof(buf), non_terminated, non_terminated));
+  TEST_ASSERT_EQUAL_STRING(
+    "PQID project=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa version=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", buf);
+
+  // Exact 1-byte boundary: "PQID project=a version=b" is 24 chars -> needs 25 bytes incl. NUL
+  char exact24[24];
+  char exact25[25];
+  TEST_ASSERT_FALSE(sigroam_format_pqid(exact24, sizeof(exact24), "a", "b"));
+  TEST_ASSERT_TRUE(sigroam_format_pqid(exact25, sizeof(exact25), "a", "b"));
+  TEST_ASSERT_EQUAL_STRING("PQID project=a version=b", exact25);
+
+  // Small output buffer / null / zero size return false cleanly
+  char tiny[10];
+  TEST_ASSERT_FALSE(sigroam_format_pqid(tiny, sizeof(tiny), "pingequa:scout-lite", "v1.21.0"));
+  TEST_ASSERT_FALSE(sigroam_format_pqid(nullptr, sizeof(buf), "a", "b"));
+  TEST_ASSERT_FALSE(sigroam_format_pqid(buf, 0, "a", "b"));
+}
+
 int main(int argc, char** argv) {
   (void)argc;
   (void)argv;
@@ -79,5 +109,6 @@ int main(int argc, char** argv) {
   RUN_TEST(test_sigroam_split_kb_validation);
   RUN_TEST(test_sigroam_sd_probe_due_and_wrap);
   RUN_TEST(test_sigroam_psram_low_water);
+  RUN_TEST(test_sigroam_format_pqid);
   return UNITY_END();
 }

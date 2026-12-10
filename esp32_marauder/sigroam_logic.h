@@ -1,6 +1,8 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 /* 1 = 2.4 GHz (channel 1..14). 2 = 5 GHz (channel > 14, including DFS).
  * 0 = not a Wi-Fi channel. Same cut the SigRoam FAP uses for ap_24 / ap_5. */
@@ -55,4 +57,34 @@ inline uint32_t sigroam_psram_low(uint32_t free_now, uint32_t idf_min, uint32_t*
     low = *seen_min;
   *seen_min = low;
   return low;
+}
+
+/* Bounded length helper for fixed-size 32-byte esp_app_desc_t string fields. */
+inline size_t sigroam_bounded_strlen(const char* s, size_t max_len) {
+  if (s == 0)
+    return 0;
+  size_t n = 0;
+  while (n < max_len && s[n] != '\0')
+    n++;
+  return n;
+}
+
+/* Format the single-line read-only `pqid` response from esp_app_desc_t fields.
+ * Never reads past 31 chars per field and falls back to "unknown" if empty/null. */
+inline bool sigroam_format_pqid(char* out, size_t out_size, const char* project, const char* version) {
+  if (out == 0 || out_size == 0)
+    return false;
+  size_t plen = sigroam_bounded_strlen(project, 31);
+  size_t vlen = sigroam_bounded_strlen(version, 31);
+  if (plen == 0) {
+    project = "unknown";
+    plen = 7;
+  }
+  if (vlen == 0) {
+    version = "unknown";
+    vlen = 7;
+  }
+  int written = snprintf(out, out_size, "PQID project=%.*s version=%.*s",
+                         (int)plen, project, (int)vlen, version);
+  return written > 0 && (size_t)written < out_size;
 }

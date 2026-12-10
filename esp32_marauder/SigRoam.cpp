@@ -1,6 +1,12 @@
 #include "SigRoam.h"
 #include "CommandLine.h"
 #include "sigroam_logic.h"
+#include <esp_idf_version.h>
+#if ESP_IDF_VERSION_MAJOR >= 5
+  #include <esp_app_desc.h>
+#else
+  #include <esp_ota_ops.h>
+#endif
 #include <esp_heap_caps.h>
 
 enum { SIGROAM_SD_POLL_MS = 30000 };
@@ -16,6 +22,7 @@ static uint32_t sigroamPsramMin(uint32_t free_now) {
 }
 
 const char PROGMEM SIGROAM_CMD[] = "sigroam";
+const char PROGMEM PQID_CMD[] = "pqid";
 
 SigRoamState sigroam_state;
 
@@ -75,6 +82,20 @@ void sigroamPrintBootBanner() {
     Serial.println(F("         PINGEQUA Scout Lite\n"));
     Serial.println(F("         Dual-band Wardriver\n"));
   #endif
+}
+
+void sigroamPrintPqid() {
+  #if ESP_IDF_VERSION_MAJOR >= 5
+    const esp_app_desc_t* desc = esp_app_get_description();
+  #else
+    const esp_app_desc_t* desc = esp_ota_get_app_description();
+  #endif
+  char line[96];
+  if (sigroam_format_pqid(line, sizeof(line),
+                          desc ? desc->project_name : nullptr,
+                          desc ? desc->version : nullptr)) {
+    Serial.println(line);
+  }
 }
 
   static uint32_t countLogsMissingWigleSidecar() {

@@ -14,6 +14,16 @@
   #undef SIGROAM_HARDWARE_DISPLAY
   #define SIGROAM_HARDWARE_DISPLAY "PINGEQUA Scout Lite (Dual-band Wardriver)"
 
+  // Standardized PINGEQUA firmware identity embedded into ESP-IDF esp_app_desc_t
+  // (app offset 0x20, Flash 0x10020) and surfaced via the read-only `pqid` CLI command.
+  // Override via build flags for future PINGEQUA boards or release overrides.
+  #ifndef PINGEQUA_APP_PROJECT_NAME
+    #define PINGEQUA_APP_PROJECT_NAME "pingequa:scout-lite"
+  #endif
+  #ifndef PINGEQUA_APP_VERSION
+    #define PINGEQUA_APP_VERSION MARAUDER_VERSION
+  #endif
+
   // Third-party carrier hardware: display "See hardware label" rather than
   // claiming JustCallMeKoko end-product/module FCC grant.
   #ifdef FCC_ID
